@@ -39,6 +39,7 @@ public sealed class PigeonFootsteps : MonoBehaviour
     }
 
     private PigeonPlayerController player;
+    private PigeonHandGrabber hands;
     private CharacterController motor;
     private Foot left;
     private Foot right;
@@ -47,10 +48,12 @@ public sealed class PigeonFootsteps : MonoBehaviour
     private float phase;
     private float motionBlend;
     private float airBlend;
+    private float reverseCarryBlend;
 
     private void Awake()
     {
         player = GetComponent<PigeonPlayerController>();
+        hands = GetComponent<PigeonHandGrabber>();
         motor = GetComponent<CharacterController>();
         if (!model) return;
         left = CacheFoot("Left");
@@ -63,7 +66,7 @@ public sealed class PigeonFootsteps : MonoBehaviour
     {
         if (left != null) DrawFoot(left, Vector3.zero, 0f);
         if (right != null) DrawFoot(right, Vector3.zero, 0f);
-        phase = motionBlend = airBlend = 0f;
+        phase = motionBlend = airBlend = reverseCarryBlend = 0f;
     }
 
     private Foot CacheFoot(string side)
@@ -99,10 +102,15 @@ public sealed class PigeonFootsteps : MonoBehaviour
         float blend = 1f - Mathf.Exp(-poseResponse * delta);
         motionBlend = Mathf.Lerp(motionBlend, walking ? 1f : 0f, blend);
         airBlend = Mathf.Lerp(airBlend, active && !grounded ? 1f : 0f, blend);
+        bool carrying = hands && hands.TryGetHeldLoot(out _);
+        bool backingUp = walking && carrying && Vector3.Dot(move, model.forward) < 0f;
+        reverseCarryBlend = Mathf.Lerp(reverseCarryBlend, backingUp ? 1f : 0f, blend);
         if (walking)
         {
-            travelDirection = model.InverseTransformDirection(move / distance);
-            phase = Mathf.Repeat(phase + distance / Mathf.Max(.15f, strideLength), 1f);
+            Vector3 direction = model.InverseTransformDirection(move / distance);
+            travelDirection = carrying ? Vector3.Lerp(travelDirection, direction, blend) : direction;
+            float stride = strideLength * Mathf.Lerp(1f, .72f, reverseCarryBlend);
+            phase = Mathf.Repeat(phase + distance / Mathf.Max(.15f, stride), 1f);
         }
 
         Pose(left, phase);
@@ -124,6 +132,8 @@ public sealed class PigeonFootsteps : MonoBehaviour
             pitch = -Mathf.Sin(swing * Mathf.PI) * 13f;
         }
 
+        stride *= Mathf.Lerp(1f, .68f, reverseCarryBlend);
+        lift *= Mathf.Lerp(1f, .83f, reverseCarryBlend);
         Vector3 offset = (travelDirection * stride + Vector3.up * lift) * motionBlend;
         offset += new Vector3(0f, .055f, -.085f) * airBlend;
         DrawFoot(foot, offset, pitch * motionBlend + 9f * airBlend);

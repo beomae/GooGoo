@@ -83,6 +83,29 @@ public static class GooGooPigeonLook
         AssetDatabase.SaveAssets();
     }
 
+    [MenuItem("GooGoo/Rig pigeon jaw")]
+    public static void RigJaw()
+    {
+        string path = Look + "/CartoonPigeonVisual.prefab";
+        var model = PrefabUtility.LoadPrefabContents(path);
+        try
+        {
+            var head = model.transform.Find("HeadPivot");
+            if (!head) throw new System.InvalidOperationException("Missing pigeon head bone.");
+            if (!head.Find("JawPivot"))
+            {
+                var lowerBeak = head.Find("Lower beak");
+                if (!lowerBeak) throw new System.InvalidOperationException("Missing pigeon lower beak.");
+                var pivot = Point(head, "JawPivot", new(0, -.055f, .183f));
+                lowerBeak.SetParent(pivot, true);
+                PrefabUtility.SaveAsPrefabAsset(model, path);
+            }
+        }
+        finally { PrefabUtility.UnloadPrefabContents(model); }
+        AssetDatabase.SaveAssets();
+        Debug.Log("GOOGOO JAW RIG PASS");
+    }
+
     private static GameObject BuildModel()
     {
         var root = new GameObject("CartoonPigeonVisual");
@@ -116,7 +139,8 @@ public static class GooGooPigeonLook
                 new Color(.84f, .81f, .79f), Quaternion.identity);
             Ellipsoid(head, "Upper beak", new(0, -.023f, .252f), new(.144f, .08f, .163f),
                 new Color(.29f, .31f, .39f), Quaternion.Euler(10, 0, 0));
-            Ellipsoid(head, "Lower beak", new(0, -.064f, .233f), new(.119f, .054f, .115f),
+            var jaw = Point(head, "JawPivot", new(0, -.055f, .183f));
+            Ellipsoid(jaw, "Lower beak", new(0, -.009f, .05f), new(.119f, .054f, .115f),
                 new Color(.45f, .45f, .51f), Quaternion.identity);
 
             for (int i = -1; i <= 1; i++)

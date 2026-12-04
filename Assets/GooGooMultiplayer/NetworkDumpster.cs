@@ -7,6 +7,7 @@ using UnityEngine;
 public sealed class NetworkDumpster : NetworkBehaviour
 {
     [SerializeField] private List<GameObject> lootPrefabs = new();
+    [SerializeField] private NetworkLootItem foodPrefab;
     [SerializeField] private Transform lid;
     [SerializeField] private Transform handle;
     [SerializeField] private Transform lootExit;
@@ -100,5 +101,9 @@ public sealed class NetworkDumpster : NetworkBehaviour
                 + transform.right * Random.Range(-1.5f, 1.5f);
             item.GetComponent<Rigidbody>().AddForce(impulse, ForceMode.VelocityChange);
         }
+        if (!foodPrefab || !NetworkManager.NetworkConfig.Prefabs.Contains(foodPrefab.gameObject)) return;
+        var food = Instantiate(foodPrefab, origin + Vector3.up * .38f, transform.rotation);
+        food.NetworkObject.Spawn();
+        food.GetComponent<Rigidbody>().AddForce(transform.forward * 3f + Vector3.up * 3f, ForceMode.VelocityChange);
     }
 }

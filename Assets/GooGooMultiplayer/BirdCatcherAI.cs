@@ -196,10 +196,10 @@ public sealed class BirdCatcherAI : NetworkBehaviour
         }
     }
 
-    internal bool TryStunServer()
+    internal bool TryStunServer(float duration = 2.5f)
     {
         if (!IsSpawned || !IsServer || state == State.Stunned || !agent.isOnNavMesh) return false;
-        stunnedUntil = Time.time + 2.5f;
+        stunnedUntil = Time.time + duration;
         state = State.Stunned;
         agent.isStopped = true;
         isStunned.Value = true;

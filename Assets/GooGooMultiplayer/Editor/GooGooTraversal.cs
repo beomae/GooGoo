@@ -109,12 +109,12 @@ public static partial class GooGooMultiplayerScene
         obstacle.center = new Vector3(doorWidth / 2, 1.25f, 0);
         obstacle.size = new Vector3(doorWidth, 2.5f, .22f);
         obstacle.carving = true;
-        Transform handle = Point(latch.transform, "Inside latch handle", new(doorWidth - .33f, .82f, .30f));
+        Transform handle = Point(hinge, "Inside latch handle", new(doorWidth - .33f, .82f, .30f));
         handle.gameObject.layer = LatchLayer;
         var interaction = handle.gameObject.AddComponent<SphereCollider>();
         interaction.radius = .28f;
         interaction.isTrigger = true;
-        var knob = DistrictBlock(handle, "Latch marker", Vector3.zero, new(.19f, .14f, .14f), RouteAmber);
+        var knob = DistrictBlock(handle, "Latch marker", new Vector3(0, 0, -.16f), new(.19f, .14f, .14f), RouteAmber);
         Object.DestroyImmediate(knob.GetComponent<Collider>());
         Set(latch, "handle", handle);
         Set(latch, "door", hinge);

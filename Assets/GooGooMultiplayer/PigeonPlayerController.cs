@@ -19,7 +19,10 @@ public sealed class PigeonPlayerController : NetworkBehaviour
     [SerializeField] private Transform view;
     [SerializeField] private GameObject ownerCamera;
     [SerializeField] private Animator animator;
-    [SerializeField] private float moveSpeed = 4f;
+    [SerializeField, Min(0f)] private float moveSpeed = 4f;
+    [SerializeField, Min(0f)] private float modelRotationSpeed = 12f;
+    [SerializeField, Min(0f)] private float gravity = 20f;
+    [SerializeField] private Transform characterModel;
     [SerializeField] private float jumpSpeed = 6f;
     [SerializeField] private float dashSpeed = 6.5f;
     [SerializeField] private float glideSpeed = 7f;
@@ -32,6 +35,21 @@ public sealed class PigeonPlayerController : NetworkBehaviour
     [SerializeField] private AudioClip cooClip;
     [SerializeField] private ParticleSystem cooEffect;
 
+    [SerializeField, Min(1)] private float startingStamina = 100f;
+    [SerializeField, Min(1)] private float staminaLimit = 200f;
+    [SerializeField, Min(1)] private float sprintCost = 25f;
+    [SerializeField, Min(1)] private float staminaRecovery = 30f;
+    private readonly NetworkVariable<float> stamina = new();
+    private readonly NetworkVariable<float> maxStamina = new();
+    private readonly NetworkVariable<bool> sprintExhausted = new();
+    private float lastSprintIntent;
+    private float resumeRecoveryAt;
+    private float nextSprintReport;
+    private bool sprintRequested;
+    private bool sentSprintIntent;
+    internal float Stamina => stamina.Value;
+    internal float MaxStamina => maxStamina.Value;
+
     public readonly NetworkVariable<int> equippedHatId = new(-1);
     public readonly NetworkVariable<bool> isCaptured = new();
     public readonly NetworkVariable<bool> isTrapped = new();
@@ -42,6 +60,22 @@ public sealed class PigeonPlayerController : NetworkBehaviour
     private PigeonHandGrabber hands;
     private PigeonDisguise disguise;
     private CatcherTrap trap;
+    private readonly NetworkVariable<short> modelFacing = new(0,
+        NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Owner);
+    private Quaternion modelRestRotation;
+    internal Vector3 ModelForward => characterModel ? characterModel.forward : transform.forward;
+    internal const float MinThrowElevation = -35f;
+    internal const float MaxThrowElevation = 55f;
+    internal Vector3 ThrowAim
+    {
+        get
+        {
+            Vector3 forward = cameraOrbit ? cameraOrbit.PlanarForward : transform.forward;
+            float elevation = Mathf.Clamp(25f - (cameraOrbit ? cameraOrbit.Pitch : 13f),
+                MinThrowElevation, MaxThrowElevation) * Mathf.Deg2Rad;
+            return forward * Mathf.Cos(elevation) + Vector3.up * Mathf.Sin(elevation);
+        }
+    }
     internal bool IsActionLocked => isCaptured.Value || isTrapped.Value || (disguise && disguise.isDisguised.Value);
     private float verticalSpeed;
     private float nextFootstep;
@@ -54,15 +88,28 @@ public sealed class PigeonPlayerController : NetworkBehaviour
     private bool serverGliding;
     private bool jumpHeldPreviously;
     private readonly NetworkVariable<bool> replicatedGlidePose = new();
-    internal bool VisualGliding => !IsActionLocked && (IsOwner ? localGliding : replicatedGlidePose.Value);
+    private bool CanGlide => !IsActionLocked && (!hands || (!hands.IsCarrying && !hands.IsEating));
+    internal bool VisualGliding => CanGlide && (IsOwner ? localGliding : replicatedGlidePose.Value);
     private static AudioClip fallbackCooClip;
 
     public override void OnNetworkSpawn()
     {
+        if (IsServer)
+        {
+            maxStamina.Value = startingStamina;
+            stamina.Value = startingStamina;
+            sprintExhausted.Value = false;
+            sprintRequested = false;
+            resumeRecoveryAt = 0f;
+        }
+        nextSprintReport = 0f;
+        sentSprintIntent = false;
         motor = GetComponent<CharacterController>();
         motor.minMoveDistance = 0f;
         networkTransform = GetComponent<ClientNetworkTransform>();
         if (ownerCamera) cameraOrbit = ownerCamera.GetComponent<GooGooCameraAnchor>();
+        if (!characterModel) characterModel = transform.Find("Mobile visual");
+        if (characterModel) modelRestRotation = characterModel.localRotation;
         hands = GetComponent<PigeonHandGrabber>();
         disguise = GetComponent<PigeonDisguise>();
         nextCoo = nextSlip = nextLocalCoo = nextLocalSlip = 0;
@@ -81,6 +128,7 @@ public sealed class PigeonPlayerController : NetworkBehaviour
         equippedHatId.OnValueChanged -= ApplyHat;
         isCaptured.OnValueChanged -= ApplyCapture;
         if (ownerCamera) ownerCamera.SetActive(false);
+        if (characterModel) characterModel.localRotation = modelRestRotation;
     }
 
     private void ApplyHat(int previous, int current)
@@ -166,15 +214,105 @@ public sealed class PigeonPlayerController : NetworkBehaviour
         return id >= 0 && id < hats.Length;
     }
 
+    internal bool TryEatServer(float bonus)
+    {
+        if (!IsServer || !IsSpawned || IsActionLocked || bonus <= 0f) return false;
+        float upgraded = Mathf.Min(Mathf.Max(staminaLimit, startingStamina), maxStamina.Value + bonus);
+        if (upgraded <= maxStamina.Value && stamina.Value >= maxStamina.Value) return false;
+        maxStamina.Value = upgraded;
+        stamina.Value = upgraded;
+        sprintExhausted.Value = false;
+        return true;
+    }
+
+    private void ReportSprint(bool requested)
+    {
+        if (requested == sentSprintIntent && (!requested || Time.unscaledTime < nextSprintReport)) return;
+        sentSprintIntent = requested;
+        nextSprintReport = Time.unscaledTime + .15f;
+        SprintIntentServerRpc(requested);
+    }
+
+    [Rpc(SendTo.Server, InvokePermission = RpcInvokePermission.Owner)]
+    private void SprintIntentServerRpc(bool requested)
+    {
+        sprintRequested = requested && !IsActionLocked;
+        lastSprintIntent = Time.unscaledTime;
+    }
+
+    private void FixedUpdate()
+    {
+        if (!IsServer || !IsSpawned) return;
+        bool requested = sprintRequested && Time.unscaledTime - lastSprintIntent < .45f &&
+            !IsActionLocked && (!hands || (!hands.IsEating && hands.HeavyCarrierCount == 0));
+        if (requested && !sprintExhausted.Value)
+        {
+            stamina.Value = Mathf.MoveTowards(stamina.Value, 0f, sprintCost * Time.fixedDeltaTime);
+            resumeRecoveryAt = Time.time + .7f;
+            if (stamina.Value <= 0f) sprintExhausted.Value = true;
+        }
+        else if (Time.time >= resumeRecoveryAt)
+        {
+            stamina.Value = Mathf.MoveTowards(stamina.Value, maxStamina.Value, staminaRecovery * Time.fixedDeltaTime);
+            if (!requested && stamina.Value >= maxStamina.Value * .2f) sprintExhausted.Value = false;
+        }
+    }
+
+    private bool ShouldGlide(bool grounded, bool spaceHeld) =>
+        CanGlide && !grounded && verticalSpeed < 0f && spaceHeld;
+
+    private void ApplyOwnerFacing(Vector2 axes, bool rotateRoot)
+    {
+        if (rotateRoot && cameraOrbit) transform.rotation = cameraOrbit.YawRotation;
+        bool carrying = hands && hands.TryGetHeldLoot(out _);
+        float movementYaw = !carrying && axes.sqrMagnitude > .001f ? Mathf.Atan2(axes.x, axes.y) * Mathf.Rad2Deg : 0f;
+        short facing = (short)Mathf.RoundToInt(movementYaw);
+        if (modelFacing.Value != facing) modelFacing.Value = facing;
+        TurnModel(movementYaw, Time.deltaTime);
+    }
+
+    private void TurnModel(float offset, float deltaTime)
+    {
+        if (!characterModel) return;
+        bool carrying = hands && hands.TryGetHeldLoot(out _);
+        if (carrying) offset = 0f;
+        Quaternion target = Quaternion.Euler(0f, offset, 0f) * modelRestRotation;
+        float rotationSpeed = modelRotationSpeed;
+        if (hands && hands.TryGetPeckPose(out var food, out _))
+        {
+            var towardFood = Vector3.ProjectOnPlane(food - characterModel.position, Vector3.up);
+            if (towardFood.sqrMagnitude > .0025f)
+            {
+                var parentRotation = characterModel.parent ? characterModel.parent.rotation : Quaternion.identity;
+                target = Quaternion.Inverse(parentRotation) * Quaternion.LookRotation(towardFood, Vector3.up);
+                rotationSpeed = Mathf.Max(rotationSpeed, 22f);
+            }
+        }
+        float blend = 1f - Mathf.Exp(-rotationSpeed * deltaTime);
+        characterModel.localRotation = Quaternion.Slerp(characterModel.localRotation, target, blend);
+    }
+
     private void Update()
     {
         var keyboard = Keyboard.current;
-        if (!IsSpawned || !IsOwner || keyboard == null) return;
-        bool spaceHeld = keyboard.spaceKey.isPressed;
+        if (!IsSpawned) return;
+        if (!IsOwner)
+        {
+            TurnModel(modelFacing.Value, Time.deltaTime);
+            return;
+        }
+        bool spaceHeld = keyboard?.spaceKey.isPressed == true;
         bool jumpPressed = spaceHeld && !jumpHeldPreviously;
         jumpHeldPreviously = spaceHeld;
-        if (IsActionLocked)
+        if (IsActionLocked || (hands && hands.IsEating))
         {
+            if (!IsActionLocked)
+            {
+                verticalSpeed = motor.isGrounded ? -2f : verticalSpeed - gravity * Time.deltaTime;
+                motor.Move(Vector3.up * (verticalSpeed * Time.deltaTime));
+            }
+            ReportSprint(false);
+            ApplyOwnerFacing(Vector2.zero, false);
             if (localGliding) { localGliding = false; SetGlidingServerRpc(false); }
             if (animator && animator.runtimeAnimatorController)
             {
@@ -183,31 +321,33 @@ public sealed class PigeonPlayerController : NetworkBehaviour
             }
             return;
         }
-        if (keyboard.digit1Key.wasPressedThisFrame) EquipHat(-1);
-        if (keyboard.digit2Key.wasPressedThisFrame) EquipHat(0);
-        if (keyboard.digit3Key.wasPressedThisFrame) EquipHat(1);
+        if (keyboard?.digit1Key.wasPressedThisFrame == true) EquipHat(-1);
+        if (keyboard?.digit2Key.wasPressedThisFrame == true) EquipHat(0);
+        if (keyboard?.digit3Key.wasPressedThisFrame == true) EquipHat(1);
 
-        Vector2 axes = new(
-            (keyboard.dKey.isPressed ? 1 : 0) - (keyboard.aKey.isPressed ? 1 : 0),
-            (keyboard.wKey.isPressed ? 1 : 0) - (keyboard.sKey.isPressed ? 1 : 0));
+        bool cursorLocked = Cursor.lockState == CursorLockMode.Locked;
+        Vector2 axes = cursorLocked
+            ? Vector2.ClampMagnitude(new Vector2(Input.GetAxis("Horizontal"), Input.GetAxis("Vertical")), 1f)
+            : Vector2.zero;
+        ApplyOwnerFacing(axes, cursorLocked);
         Vector3 forward = cameraOrbit ? cameraOrbit.PlanarForward :
             Vector3.ProjectOnPlane(view ? view.forward : Vector3.forward, Vector3.up).normalized;
         if (forward.sqrMagnitude < 0.01f) forward = Vector3.forward;
-        Vector3 direction = (forward * axes.y + Vector3.Cross(Vector3.up, forward) * axes.x).normalized;
-        bool sprint = keyboard.leftShiftKey.isPressed || keyboard.rightShiftKey.isPressed;
+        Vector3 direction = forward * axes.y + Vector3.Cross(Vector3.up, forward) * axes.x;
         bool grounded = motor.isGrounded;
         if (grounded) verticalSpeed = jumpPressed ? jumpSpeed : -2f;
-        else verticalSpeed -= 20f * Time.deltaTime;
+        else verticalSpeed -= gravity * Time.deltaTime;
 
-        bool gliding = !grounded && verticalSpeed < 0 && spaceHeld;
+        bool gliding = ShouldGlide(grounded, spaceHeld);
         bool hasHat = TryGetHat(out var hat);
         float hatSpeed = !hasHat ? 1 : Mathf.Max(0.1f, gliding ? hat.glideMultiplier : hat.moveMultiplier);
         if (gliding) verticalSpeed = -glideDescent;
 
-        if (direction.sqrMagnitude > 0.01f)
-            transform.rotation = Quaternion.RotateTowards(transform.rotation, Quaternion.LookRotation(direction), 900 * Time.deltaTime);
-
         int carriers = hands ? hands.HeavyCarrierCount : 0;
+        bool wantsSprint = grounded && !jumpPressed && carriers == 0 && direction.sqrMagnitude > .01f &&
+            (keyboard?.leftShiftKey.isPressed == true || keyboard?.rightShiftKey.isPressed == true);
+        ReportSprint(wantsSprint);
+        bool sprint = wantsSprint && !sprintExhausted.Value && stamina.Value > 0f;
         float speed = carriers > 0 ? (carriers == 1 ? soloCarrySpeed : teamCarrySpeed) :
             (gliding ? glideSpeed : sprint ? dashSpeed : moveSpeed) * hatSpeed;
         motor.Move((direction * speed + Vector3.up * verticalSpeed) * Time.deltaTime);
@@ -217,12 +357,12 @@ public sealed class PigeonPlayerController : NetworkBehaviour
             localGliding = gliding;
             SetGlidingServerRpc(gliding);
         }
-        if (keyboard.qKey.wasPressedThisFrame && Time.time >= nextLocalCoo)
+        if (keyboard?.qKey.wasPressedThisFrame == true && Time.time >= nextLocalCoo)
         {
             nextLocalCoo = Time.time + 5f;
             CooAggroServerRpc();
         }
-        if (gliding && keyboard.rKey.wasPressedThisFrame && Time.time >= nextLocalSlip)
+        if (gliding && keyboard?.rKey.wasPressedThisFrame == true && Time.time >= nextLocalSlip)
         {
             nextLocalSlip = Time.time + 8f;
             DropSlipHazardServerRpc(transform.position);
@@ -296,16 +436,23 @@ public sealed class PigeonPlayerController : NetworkBehaviour
     }
 
     [Rpc(SendTo.Server, InvokePermission = RpcInvokePermission.Owner)]
-    private void SetGlidingServerRpc(bool gliding)
+    private void SetGlidingServerRpc(bool gliding) => SetGlidingServer(gliding);
+
+    internal void StopGlidingServer()
     {
-        serverGliding = gliding && !IsActionLocked;
+        if (IsServer) SetGlidingServer(false);
+    }
+
+    private void SetGlidingServer(bool gliding)
+    {
+        serverGliding = gliding && CanGlide;
         replicatedGlidePose.Value = serverGliding;
     }
 
     [Rpc(SendTo.Server, InvokePermission = RpcInvokePermission.Owner)]
     private void DropSlipHazardServerRpc(Vector3 dropPos)
     {
-        if (IsActionLocked || !serverGliding || Time.time < nextSlip || !slipHazardPrefab ||
+        if (!CanGlide || !serverGliding || Time.time < nextSlip || !slipHazardPrefab ||
             !NetworkManager.NetworkConfig.Prefabs.Contains(slipHazardPrefab.gameObject)) return;
         float offset = (dropPos - transform.position).sqrMagnitude;
         if (!float.IsFinite(offset) || offset > 1.5f * 1.5f) return;

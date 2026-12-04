@@ -52,7 +52,6 @@ public sealed class PigeonWingPose : MonoBehaviour
     {
         if (!wing.pivot) return;
         var parent = wing.pivot.parent;
-        Vector3 spread = new(side, .12f, -.09f);
         Vector3 raised = new(side * .19f, .68f, .04f);
         if (loot && loot.TryGetCarryBounds(out var bounds))
         {
@@ -64,7 +63,7 @@ public sealed class PigeonWingPose : MonoBehaviour
             raised.y = Mathf.Max(.31f, raised.y);
         }
 
-        Quaternion spreadRotation = PointWing(wing.restRotation, spread);
+        Quaternion spreadRotation = GetGlideRotation(side);
         Quaternion raisedRotation = PointWing(wing.restRotation, raised);
         Quaternion rotation = Quaternion.Slerp(wing.restRotation, spreadRotation, glideBlend);
         wing.pivot.localRotation = Quaternion.Slerp(rotation, raisedRotation, carryBlend);
@@ -73,6 +72,14 @@ public sealed class PigeonWingPose : MonoBehaviour
         float carryStretch = Mathf.Clamp(raised.magnitude / .25f, 1.25f, 3.2f);
         stretch = Mathf.Lerp(stretch, carryStretch, carryBlend);
         wing.pivot.localScale = Vector3.Scale(wing.restScale, new Vector3(1f, 1f, stretch));
+    }
+
+    private static Quaternion GetGlideRotation(int side)
+    {
+        Vector3 span = new Vector3(side, -.09f, -.16f).normalized;
+        // The folded mesh is thin on local X. Lay its wide face flat and keep the underside below.
+        Vector3 normal = Vector3.ProjectOnPlane(Vector3.up, span).normalized * side;
+        return Quaternion.LookRotation(span, Vector3.Cross(span, normal));
     }
 
     private static Quaternion PointWing(Quaternion rest, Vector3 direction) =>

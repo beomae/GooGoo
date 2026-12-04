@@ -12,6 +12,13 @@ public sealed class NetworkLootItem : NetworkBehaviour
     [SerializeField, Min(0)] private float noiseSpeed = 4;
     [SerializeField, Min(0)] private float noiseRadius = 10;
 
+    [SerializeField, Min(0)] private float foodStaminaBonus;
+    [SerializeField, Min(0)] private float stunImpactSpeed = 4f;
+    private float thrownUntil;
+    private PigeonHandGrabber eatingReservation;
+
+    internal bool IsFood => foodStaminaBonus > 0f;
+
     public readonly NetworkVariable<bool> isHeld = new();
     public readonly NetworkVariable<bool> isCollected = new(false);
     public readonly NetworkVariable<int> carrierCount = new();
@@ -49,6 +56,8 @@ public sealed class NetworkLootItem : NetworkBehaviour
 
     public override void OnNetworkSpawn()
     {
+        thrownUntil = 0f;
+        eatingReservation = null;
         if (IsServer && requiresPartner) narrowGaps = FindObjectsByType<PigeonOnlyGap>();
         lastPhysicsPosition = body.position;
         if (IsServer) NetworkObject.DontDestroyWithOwner = true;
@@ -59,9 +68,10 @@ public sealed class NetworkLootItem : NetworkBehaviour
 
     internal bool TryGrabServer(PigeonHandGrabber hand)
     {
-        if (!IsServer || !IsSpawned || isCollected.Value || !CompareTag("LootItem")) return false;
+        if (!IsServer || !IsSpawned || isCollected.Value || IsFood || !CompareTag("LootItem")) return false;
         if (!isHeld.Value)
         {
+            thrownUntil = 0f;
             primary = hand;
             primaryCarrier.Value = hand.NetworkObject;
             RefreshCarrierCollisions();
@@ -167,13 +177,17 @@ public sealed class NetworkLootItem : NetworkBehaviour
         return found;
     }
 
-    internal void ThrowServer(PigeonHandGrabber hand, float force)
+    internal static Vector3 GetThrowVelocity(Vector3 forward, float speed) =>
+        forward.normalized * speed;
+
+    internal void ThrowServer(PigeonHandGrabber hand, Vector3 aimForward, float force)
     {
         if (!IsServer || !isHeld.Value || (primary != hand && partner != hand)) return;
         Vector3 velocity = primary == hand && (!requiresPartner || partner)
-            ? (hand.transform.forward + Vector3.up * 0.2f).normalized * force
+            ? GetThrowVelocity(aimForward, force)
             : Vector3.zero;
         ReleaseServer(velocity);
+        thrownUntil = velocity.sqrMagnitude > 0f ? Time.time + 1.25f : 0f;
     }
 
     internal void DropServer(PigeonHandGrabber hand)
@@ -183,6 +197,7 @@ public sealed class NetworkLootItem : NetworkBehaviour
 
     private void ReleaseServer(Vector3 velocity)
     {
+        thrownUntil = 0f;
         ClearHandsServer();
         isHeld.Value = false;
         NetworkObject.RemoveOwnership();
@@ -205,12 +220,38 @@ public sealed class NetworkLootItem : NetworkBehaviour
         }
     }
 
+    internal bool TryReserveEatingServer(PigeonHandGrabber hand)
+    {
+        if (!IsServer || !IsSpawned || !IsFood || isCollected.Value || isHeld.Value || eatingReservation) return false;
+        eatingReservation = hand;
+        return true;
+    }
+
+    internal void ReleaseEatingServer(PigeonHandGrabber hand)
+    {
+        if (IsServer && eatingReservation == hand) eatingReservation = null;
+    }
+
+    internal bool TryEatServer(PigeonPlayerController player)
+    {
+        if (!IsServer || !IsSpawned || !IsFood || isCollected.Value || isHeld.Value ||
+            !player || !player.TryEatServer(foodStaminaBonus)) return false;
+        MarkCollectedServer();
+        FinishCollectionServer();
+        return true;
+    }
+
     internal bool TryCollectServer()
     {
-        if (!IsServer || !IsSpawned || isCollected.Value) return false;
+        if (!IsServer || !IsSpawned || IsFood || isCollected.Value) return false;
+        MarkCollectedServer();
+        return true;
+    }
+
+    private void MarkCollectedServer()
+    {
         ForceReleaseServer();
         isCollected.Value = true;
-        return true;
     }
 
     private void ForceReleaseServer()
@@ -252,8 +293,25 @@ public sealed class NetworkLootItem : NetworkBehaviour
         if (IsServer) ClearHandsServer();
     }
 
+    private void OnTriggerEnter(Collider other)
+    {
+        if (TryStunOnHit(other, body.linearVelocity.sqrMagnitude))
+            EmitNoiseServer(other.ClosestPoint(body.position), noiseRadius);
+    }
+
+    private bool TryStunOnHit(Collider other, float impactSpeedSquared)
+    {
+        if (!IsSpawned || !IsServer || isCollected.Value || isHeld.Value ||
+            thrownUntil <= Time.time || impactSpeedSquared < stunImpactSpeed * stunImpactSpeed) return false;
+        var catcher = other.GetComponentInParent<BirdCatcherAI>();
+        if (!catcher || !catcher.TryStunServer(1f)) return false;
+        thrownUntil = 0f;
+        return true;
+    }
+
     private void OnCollisionEnter(Collision collision)
     {
+        TryStunOnHit(collision.collider, collision.relativeVelocity.sqrMagnitude);
         if (!IsSpawned || !IsServer || isCollected.Value || isHeld.Value || collision.contactCount == 0 || Time.time < nextNoise ||
             collision.relativeVelocity.sqrMagnitude < noiseSpeed * noiseSpeed) return;
         nextNoise = Time.time + 0.2f;

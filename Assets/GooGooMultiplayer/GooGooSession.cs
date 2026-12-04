@@ -21,6 +21,7 @@ public sealed class GooGooSession : MonoBehaviour
     private GUIStyle centerStyle;
     private Font uiFont;
     private PigeonHandGrabber localHands;
+    private PigeonPlayerController localPlayer;
     private Camera playerCamera;
     private string interactionHint;
     private float nextHintRefresh;
@@ -62,6 +63,7 @@ public sealed class GooGooSession : MonoBehaviour
         if (!player)
         {
             localHands = null;
+            localPlayer = null;
             playerCamera = null;
             interactionHint = null;
             return;
@@ -69,6 +71,7 @@ public sealed class GooGooSession : MonoBehaviour
         if (!localHands || localHands.NetworkObject != player)
         {
             localHands = player.GetComponent<PigeonHandGrabber>();
+            localPlayer = player.GetComponent<PigeonPlayerController>();
             playerCamera = player.GetComponentInChildren<Camera>();
             nextHintRefresh = 0;
         }
@@ -140,6 +143,17 @@ public sealed class GooGooSession : MonoBehaviour
             var prompt = new Rect((Screen.width - width) * .5f, Screen.height - 76f, width, 37f);
             GUI.Box(prompt, GUIContent.none);
             GUI.Label(prompt, interactionHint, centerStyle);
+        }
+        if (localPlayer && localPlayer.MaxStamina > 0f)
+        {
+            float ratio = Mathf.Clamp01(localPlayer.Stamina / localPlayer.MaxStamina);
+            var bar = new Rect(16, Screen.height - 45, Mathf.Min(212f, Screen.width - 32f), 26);
+            GUI.Box(bar, GUIContent.none);
+            var saved = GUI.color;
+            GUI.color = new Color(.38f, .78f, .36f);
+            GUI.DrawTexture(new Rect(bar.x + 2, bar.y + 2, (bar.width - 4) * ratio, bar.height - 4), Texture2D.whiteTexture);
+            GUI.color = saved;
+            GUI.Label(bar, $"스태미나 {Mathf.CeilToInt(localPlayer.Stamina)} / {Mathf.RoundToInt(localPlayer.MaxStamina)}", centerStyle);
         }
         DrawWaypoint();
     }
